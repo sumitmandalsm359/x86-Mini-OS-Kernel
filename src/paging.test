@@ -1,0 +1,926 @@
+#include <test.h>
+#include <interrupt.h>
+#include <percpu.h>
+#include <ipm.h>
+#include <cpu.h>
+#include <acpi.h>
+
+// Test the result of create_recursive_entry.
+static bool paging_create_recursive_entry_test(void) {
+    struct page_dir dir;
+    memzero(&dir, sizeof(dir));
+
+    // We use the virtual address for the dir here, but that is fine.
+    create_recursive_entry(&dir);
+
+    // All entries except the last one should still be 0.
+    for (uint16_t i = 0; i < 1023; ++i) {
+        TEST_ASSERT(!dir.entry[i].val);
+    }
+
+    union pde_t const last = dir.entry[1023];
+    TEST_ASSERT(last.present == 1);
+    TEST_ASSERT(last.writable == 1);
+    TEST_ASSERT(last.user_accessible == 0);
+    TEST_ASSERT(last.write_through == 1);
+    TEST_ASSERT(last.cache_disable == 1);
+    TEST_ASSERT(last.accessed == 0);
+    TEST_ASSERT(last.page_table_addr == ((uint32_t)to_phys(&dir)) >> 12);
+    return true;
+}
+
+static bool paging_get_curr_page_dir_vaddr_test(void) {
+    uint32_t const vaddr = (uint32_t)get_page_dir(get_curr_addr_space());
+    return vaddr == 0xFFFFF000;
+}
+
+static bool paging_get_page_table_vaddr_test() {
+    uint16_t const index = 0x1AB;
+    struct page_dir * const page_dir = get_page_dir(get_curr_addr_space());
+    uint32_t const vaddr = (uint32_t)get_page_table(page_dir, index);
+    TEST_ASSERT(vaddr >> 22 == 1023);
+    TEST_ASSERT(((vaddr >> 12) & 0x3FF) == index);
+    return true;
+}
+
+static bool paging_pde_and_pte_index_test(void) {
+    uint32_t const pde_idx = 0x123;
+    uint32_t const pte_idx = 0x1BA;
+    void const * const addr = (void*)((pde_idx << 22) | (pte_idx << 12) | 0x74);
+    return pde_index(addr) == pde_idx && pte_index(addr) == pte_idx;
+}
+
+// Call map_page and check that the PDE and PTE have been mutated accordingly.
+static bool _paging_map_page_page_table_test_runner(uint32_t const flags) {
+    void const * const paddr = (void*)0xD00000; 
+    void const * const vaddr = (void*)0xF00000; 
+
+    uint32_t const pde_idx = pde_index(vaddr);
+    uint32_t const pte_idx = pte_index(vaddr);
+
+    map_page_in(get_curr_addr_space(), paddr, vaddr, flags);
+
+    struct page_dir * const page_dir = get_page_dir(get_curr_addr_space());
+    union pde_t const pde = get_page_dir(get_curr_addr_space())->entry[pde_idx];
+    union pte_t const pte = get_page_table(page_dir, pde_idx)->entry[pte_idx];
+
+    unmap_page_in(get_curr_addr_space(), vaddr, false);
+    cpu_invalidate_tlb();
+
+
+    TEST_ASSERT(pde.present == 1);
+    TEST_ASSERT(pde.writable == 1);
+    TEST_ASSERT(pde.user_accessible == (bool)(flags & VM_USER));
+    TEST_ASSERT(pde.write_through == 0);
+    TEST_ASSERT(pde.cache_disable == 0);
+    TEST_ASSERT(pde.accessed == 1);
+
+    TEST_ASSERT(pte.present == 1);
+    TEST_ASSERT(pte.writable == (bool)(flags & VM_WRITE));
+    TEST_ASSERT(pte.user_accessible == (bool)(flags & VM_USER));
+    TEST_ASSERT(pte.write_through == (bool)(flags & VM_WRITE_THROUGH));
+    TEST_ASSERT(pte.cache_disable == (bool)(flags & VM_CACHE_DISABLE));
+    TEST_ASSERT(pte.accessed == 0);
+    TEST_ASSERT(pte.dirty == 0);
+    TEST_ASSERT(pte.zero == 0);
+    TEST_ASSERT(pte.global == (bool)!(flags & VM_NON_GLOBAL));
+    TEST_ASSERT(pte.frame_addr == ((uint32_t)paddr) >> 12);
+
+    return true;
+}
+static bool paging_map_page_page_table_test(void) {
+    // Try out all combinations of flags.
+    for (uint32_t flag = 0; flag <= 0b11111; ++flag) {
+        TEST_ASSERT(_paging_map_page_page_table_test_runner(flag));
+    }
+    return true;
+}
+
+static bool paging_map_test(void) {
+    void const * const paddr = to_phys(KERNEL_START_ADDR);
+    uint8_t const * const vaddr = (uint8_t*)0xF00000; 
+
+    // Map a couple of pages in read only.
+    paging_map(paddr, vaddr, 4 * PAGE_SIZE, 0);
+
+    // Check that we read the same thing.
+    uint8_t const * const higher_half = (uint8_t*)KERNEL_START_ADDR;
+    bool success = true;
+    for (size_t i = 0; i < 4 * PAGE_SIZE; ++i) {
+        if (*(higher_half + i) != *(vaddr + i)) {
+            success = false;
+            break;
+        }
+    }
+
+    paging_unmap(vaddr, 4 * PAGE_SIZE);
+
+    return success;
+}
+
+// End to end test for paging / page-fault / interrupt.
+// The goal here is to trigger page fault and make sure that:
+//  1) We detect it.
+//  2) The correct CR2 is reported.
+//  3) The correct error code is reported.
+//  4) We can resolve them mapping the faulting memory.
+// To spice things up we trigger two page faults:
+//  1) A write to a page that is not marked present.
+//  2) Another writing a page that is read only.
+//
+// The test setup is as follows:
+//  1) Register a handler for the interrupt 14 (PF).
+//  2) Trigger a page fault by writing to a virtual memory address that is not
+//  mapped.
+//  3) In the handler: Record the values of CR2 and error code, map the faulting
+//  virtual address to a new physical frame (freshly allocate) in _read only_.
+//  4) Return from the handler, the write resumes execution but triggers another
+//  segfault as the page is read-only.
+//  5) In the handler: Set the writable bit for the physical frame mapped to the
+//  faulting address.
+//  6) Return from the handler. The write should now succeed.
+//  7) After the write check the values of the CR2 and error code for the two
+//  page fault. There should be as follow:
+//      _ CR2 should be the same in both fault, that is the address used to
+//      perform the write.
+//      _ Error code should be 2 in the first fault as it is a ring 0 write on a
+//      non-present page.
+//      _ Error code should be 3 in the second fault as it is a ring 0 write on
+//      a present page that triggered a protection fault.
+//  8) Finally reading the value from the same pointer should return the value
+//  we wrote.
+
+// The number of page fault handled by the dummy handler below.
+static volatile uint8_t number_page_fault = 0;
+// The faulting address, per fault that happened.
+static volatile void const* fault_addrs[2];
+// The error code, per fault that happened.
+static volatile uint32_t error_codes[2];
+// The allocated frame in the page fault handler.
+static void * allocated_frame_in_pagefault_handler = NULL;
+
+// The temporary page fault handler.
+static void dummy_pf_handler(struct interrupt_frame const * const frame) {
+    void const * const cr2 = cpu_read_cr2();
+
+    // Save the faulting addr and error code for this fault.
+    fault_addrs[number_page_fault] = cr2;
+    error_codes[number_page_fault] = frame->error_code;
+
+    number_page_fault ++;
+
+    void const * const page_addr = get_page_addr(cr2);
+    if (number_page_fault == 1) {
+        // On the first page fault, map the page read only. This will trigger
+        // a second segfault, at this point map it with write permissions.
+        void * const phy_frame = alloc_frame();
+        allocated_frame_in_pagefault_handler = phy_frame;
+        paging_map(phy_frame, page_addr, PAGE_SIZE, 0);
+    } else {
+        // Enable write bit on the second fault.
+        uint32_t const pde_idx = pde_index(cr2);
+        uint32_t const pte_idx = pte_index(cr2);
+        struct page_dir * const page_dir = get_page_dir(get_curr_addr_space());
+        struct page_table * const page_table = get_page_table(page_dir,
+                                                              pde_idx);
+        page_table->entry[pte_idx].writable = 1;
+        cpu_invalidate_tlb();
+    }
+}
+
+static bool paging_pagefault_test(void) {
+    // Register the dummy handler and enable interrupts.
+    interrupt_register_local_callback(14, dummy_pf_handler);
+    cpu_set_interrupt_flag(true);
+
+    number_page_fault = 0;
+
+    // Use the following address to trigger a page fault.
+    void const * const fault_addr = (void*)0xBEEFDEAD;
+
+    // The write will trigger two page faults as describe in the comment above.
+    *((uint32_t*)fault_addr) = 0xCAFEBABE;
+
+    // Read the memory addr that was faulting before. We will later use it to
+    // make sure the write went-through.
+    uint32_t const read_val = *((uint32_t*)fault_addr);
+
+    // Unmap the page mapped by the dummy_pf_handler function.
+    void const * const page_addr = get_page_addr(fault_addr);
+    paging_unmap(page_addr, PAGE_SIZE);
+
+    // Both faults should have been triggered by the faulting address above.
+    TEST_ASSERT(fault_addrs[0] == fault_addr);
+    TEST_ASSERT(fault_addrs[1] == fault_addr);
+    // First error was a write to a page that was not present.
+    TEST_ASSERT(error_codes[0] == 2);
+    // Second error is a write to a non-writable page.
+    TEST_ASSERT(error_codes[1] == 3);
+    // We should have experienced 2 faults only.
+    TEST_ASSERT(number_page_fault == 2);
+    // The write must have went through.
+    TEST_ASSERT(read_val == 0xCAFEBABE);
+
+    cpu_set_interrupt_flag(false);
+    interrupt_delete_local_callback(14);
+    free_frame(allocated_frame_in_pagefault_handler);
+    return true;
+}
+
+// Test unmapping a page.
+static bool paging_unmap_page_test(void) {
+    void const * const frame = alloc_frame();
+    void const * const vaddr = (void*)0xBEEFDEAD;
+
+    // Map the virtual addr to a physical frame.
+    paging_map(frame, get_page_addr(vaddr), PAGE_SIZE, 0);
+
+    // Reset the attributes of the page fault handler.
+    fault_addrs[0] = NULL;
+    fault_addrs[1] = NULL;
+    error_codes[0] = 0;
+    error_codes[1] = 0;
+    number_page_fault = 0;
+
+    interrupt_register_local_callback(14, dummy_pf_handler);
+    cpu_set_interrupt_flag(true);
+
+    // Since the virtual address is mapped we should be able to read it without
+    // trigerring a page fault.
+    uint32_t const __attribute__((unused)) read1 = *((uint32_t*)vaddr);
+    TEST_ASSERT(number_page_fault == 0);
+
+    // Unmap the page.
+    paging_unmap(get_page_addr(vaddr), PAGE_SIZE);
+
+    // Re-read the pointer again. This time we expect a page fault. Note that
+    // the handler will map the address again, but not necessarily to the same
+    // physical frame. This does not really matter for this test as were are not
+    // interested in the values read.
+    uint32_t const __attribute__((unused)) read2 = *((uint32_t volatile*)vaddr);
+
+    TEST_ASSERT(number_page_fault == 1);
+    TEST_ASSERT(fault_addrs[0] == vaddr);
+    // Privilege read on a non-present page => error code 0
+    TEST_ASSERT(error_codes[0] == 0);
+
+    // Since the page fault handler had to map the virtual page we need to unmap
+    // it again.
+    paging_unmap(get_page_addr(vaddr), PAGE_SIZE);
+    free_frame(allocated_frame_in_pagefault_handler);
+    free_frame(frame);
+
+    cpu_set_interrupt_flag(false);
+    interrupt_delete_local_callback(14);
+    return true;
+}
+
+// Tests that when unmapping a virtual address, the paging_unmap function will
+// free any frames that contains a page table that is not required anymore.
+static bool paging_unmap_frees_frames_test(void) {
+    // The number of pages allocated at the start of this test.
+    uint32_t const allocated_at_start = frames_allocated();
+
+    // Map a huge memory area, the goal here is to force paging_map to allocate
+    // as many frames for new page tables as possible.
+    void const * const paddr = (void*)NULL;
+    void const * const vaddr = (void*)NULL;
+    // 16MiB map.
+    size_t const len = 16 * (1 << 20);
+
+    // The flags don't matter at all.
+    paging_map(paddr, vaddr, len, 0);
+
+    // Compute the number of new frames allocated by paging_map. Each allocated
+    // frame should correspond to a new page table.
+    uint32_t const delta_allocs = frames_allocated() - allocated_at_start;
+
+    // Unmap.
+    paging_unmap(vaddr, len);
+    // We expect one page table per 4MiB mapped, hence the same amount for
+    // allocation.
+    uint32_t const expected_delta = ceil_x_over_y_u32(len, 4 << 20);
+    return expected_delta == delta_allocs &&
+        frames_allocated() == allocated_at_start;
+}
+
+// Test for page_is_mapped.
+static bool paging_page_is_mapped_test(void) {
+    struct addr_space * const as = get_curr_addr_space();
+    void const * const frame = alloc_frame();
+
+    TEST_ASSERT(!page_is_mapped(as, frame));
+    paging_map(frame, frame, PAGE_SIZE, 0);
+    TEST_ASSERT(page_is_mapped(as, frame));
+
+    paging_unmap(frame, PAGE_SIZE);
+    TEST_ASSERT(!page_is_mapped(as, frame));
+    free_frame(frame);
+    return true;
+}
+
+static bool paging_find_next_non_mapped_page_test(void) {
+    struct addr_space * const as = get_curr_addr_space();
+    void * const frame = alloc_frame();
+
+    TEST_ASSERT(find_next_non_mapped_page(as, frame) == frame);
+
+    // Now map some pages starting at address frame. Map 1, 2, ..., 8 pages and
+    // check that find_next_non_mapped_page return the correct address.
+    for (uint8_t i = 0; i < 8; ++i) {
+        paging_map(frame, frame + i * PAGE_SIZE, PAGE_SIZE, 0);
+        // This is the address of the page rigth after the one we mapped above.
+        // This page should be non mapped.
+        void * const exp_addr = frame + (i+1) * PAGE_SIZE;
+        TEST_ASSERT(find_next_non_mapped_page(as, frame) == exp_addr);
+    }
+
+    // Cleanup.
+    for (uint8_t i = 0; i < 8; ++i) {
+        paging_unmap(frame + i * PAGE_SIZE, PAGE_SIZE);
+    }
+
+    free_frame(frame);
+    return true;
+}
+
+// Check that find_next_non_mapped_page() will not return a page belonging to
+// the temp map memory region.
+static bool paging_find_next_non_mapped_page_end_test(void) {
+    struct addr_space * const as = get_curr_addr_space();
+    // The last page before the temp map.
+    void * const addr = (void*)(TEMP_MAP_PDE_IDX << 22) - PAGE_SIZE;
+    TEST_ASSERT(find_next_non_mapped_page(as, addr) == addr);
+    TEST_ASSERT(compute_hole_size(as, addr) == 1);
+    TEST_ASSERT(find_next_non_mapped_page(as, addr + PAGE_SIZE) == NO_REGION);
+    return true;
+}
+
+static bool paging_compute_hole_size_test(void) {
+    struct addr_space * const as = get_curr_addr_space();
+    void * const frame = alloc_frame();
+
+    // If nothing is mapped in the lower half then we expect the hole starting
+    // at address 0x0 to span all the way to the start of the kernel.
+    uint32_t const num_frames_to_kernel = (uint32_t)KERNEL_PHY_OFFSET >> 12;
+    TEST_ASSERT(compute_hole_size(as, NULL) == num_frames_to_kernel);
+
+    // map the frame to its identity postion + at 3 pages after that.
+    // essentially we are creating a hole between the two mapped pages of size 2
+    // * page_size.
+    paging_map(frame, frame, PAGE_SIZE, 0);
+    paging_map(frame, frame + 3 * PAGE_SIZE, PAGE_SIZE, 0);
+
+    TEST_ASSERT(compute_hole_size(as, 0x0) == (uint32_t)frame >> 12);
+
+    TEST_ASSERT(!compute_hole_size(as, frame));
+    TEST_ASSERT(compute_hole_size(as, frame + PAGE_SIZE) == 2);
+
+    paging_map(frame, frame + 2 * PAGE_SIZE, PAGE_SIZE, 0);
+    TEST_ASSERT(compute_hole_size(as, frame + PAGE_SIZE) == 1);
+
+    paging_unmap(frame, PAGE_SIZE);
+    paging_unmap(frame + 2 * PAGE_SIZE, PAGE_SIZE);
+    paging_unmap(frame + 3 * PAGE_SIZE, PAGE_SIZE);
+    free_frame(frame);
+    return true;
+}
+
+// Test the paging_find_contiguous_non_mapped_pages.
+static bool paging_find_contiguous_non_mapped_pages_test(void) {
+    void * const frame = alloc_frame();
+
+    // Map the frame to its identity postion + at 3 pages after that.
+    // Essentially we are creating a hole between the two mapped pages of size 2
+    // * PAGE_SIZE.
+    paging_map(frame, frame, PAGE_SIZE, 0);
+    paging_map(frame, frame + 3 * PAGE_SIZE, PAGE_SIZE, 0);
+
+    void * const start2 = paging_find_contiguous_non_mapped_pages(frame, 2);
+    TEST_ASSERT(start2 == frame + PAGE_SIZE);
+
+    // We cannot fit 3 frames between the two pages, it has to go after the
+    // second page.
+    void * const start3 = paging_find_contiguous_non_mapped_pages(frame, 3);
+    TEST_ASSERT(start3 == frame + 4 * PAGE_SIZE);
+
+    paging_unmap(frame, PAGE_SIZE);
+    paging_unmap(frame + 3 * PAGE_SIZE, PAGE_SIZE);
+    free_frame(frame);
+    return true;
+}
+
+static bool paging_idempotency_test(void) {
+    void const * const addr = (void*)0xBEEFBABE;
+    
+    // ID map the address for two pages. With arbitrary flags.
+    paging_map(addr, addr, 2 * PAGE_SIZE, VM_WRITE);
+    // ID map the address + one page for one page. This overlap the mapping
+    // above but it does not change it as the attributes are the same.
+    paging_map(addr + PAGE_SIZE, addr + PAGE_SIZE, PAGE_SIZE, VM_WRITE);
+
+    paging_unmap(addr, 2 * PAGE_SIZE);
+    return true;
+}
+
+// Check that one can give non 4KiB aligned addresses to paging_map.
+static bool paging_non_aligned_addrs(void) {
+    uint8_t const * const virt = (void*)0x0FFE;
+    TEST_ASSERT(is_4kib_aligned(KERNEL_START_ADDR));
+    uint8_t const * const phy = to_phys(KERNEL_START_ADDR + 0xFFE);
+
+    // Map 4 bytes. The issue here is that the start addresses have a page
+    // offset of 0xFFE, therefore what paging_map needs to do is map two pages.
+    paging_map(phy, virt, 4, 0);
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        TEST_ASSERT(virt[i] == *(KERNEL_START_ADDR + 0xFFE + i));
+    }
+
+    paging_unmap(virt, 4);
+    return true;
+}
+
+// TLB shootdown test.
+
+static void *test_tlb_shootdown_vaddr = NULL;
+static void *test_tlb_shootdown_paddr = NULL;
+static bool test_tlb_shootdown_remote_got_page_fault = false;
+
+static void _paging_test_tlb_shootdown_page_fault_handler(
+    struct interrupt_frame const * const frame) {
+    ASSERT(frame);
+    LOG("[%u] Page fault\n", cpu_id());
+
+    // We need to remap the page here, otherwise we will triple page-fault.
+    paging_map(test_tlb_shootdown_paddr,
+               test_tlb_shootdown_vaddr,
+               PAGE_SIZE,
+               VM_WRITE);
+
+    test_tlb_shootdown_remote_got_page_fault = true;
+}
+
+static void _paging_test_tlb_shootdown_writer(void * arg) {
+    uint32_t const value = (uint32_t)arg;
+    // Volatile is required here to make sure we are writing to memory and not
+    // cache.
+    uint32_t volatile *ptr = test_tlb_shootdown_vaddr;
+    *ptr = value;
+}
+
+static bool paging_tlb_shootdown_test(void) {
+    test_tlb_shootdown_paddr = alloc_frame();
+    test_tlb_shootdown_vaddr = paging_find_contiguous_non_mapped_pages(0x0, 1);
+
+    paging_map(test_tlb_shootdown_paddr,
+               test_tlb_shootdown_vaddr,
+               PAGE_SIZE,
+               VM_WRITE);
+
+    // We have a write map vaddr -> paddr. Start the other cpu to continuously
+    // write to this location.
+
+    // Register the temporary page fault handler for the test.
+    interrupt_register_global_callback(14,
+        _paging_test_tlb_shootdown_page_fault_handler);
+
+    uint8_t const cpu = (cpu_id() + 1) % acpi_get_number_cpus();
+    uint32_t const val = 0xBEEFBABE;
+    exec_remote_call(cpu, _paging_test_tlb_shootdown_writer, (void*)val, true);
+
+    // Wait for the writer function to start on the remote cpu.
+    TEST_ASSERT(*(uint32_t*)test_tlb_shootdown_vaddr == val);
+
+    // The remote cpu is writing in a loop. Remove the mapping.
+    paging_unmap(test_tlb_shootdown_vaddr, PAGE_SIZE);
+
+    // Wait for the remote cpu to get a page fault. Note: We need to enable
+    // interrupts here as the remote cpu will map the faulting page in the page
+    // fault handler and try to send us a TLB_SHOOTDOWN message to which we must
+    // ack.
+    cpu_set_interrupt_flag(true);
+    exec_remote_call(cpu, _paging_test_tlb_shootdown_writer, (void*)val, true);
+    TEST_ASSERT(test_tlb_shootdown_remote_got_page_fault);
+    paging_unmap_and_free_frames(test_tlb_shootdown_vaddr, PAGE_SIZE);
+    interrupt_delete_global_callback(14);
+    return true;
+}
+
+static bool get_page_dir_test(void) {
+    cpu_set_interrupt_flag(false);
+    // Case 1: Call get_page_dir on the current address space, this should
+    // return the recursive address.
+    struct page_dir const * const pd1 = get_page_dir(get_curr_addr_space());
+    TEST_ASSERT((void*)pd1 == (void*)0xFFFFF000);
+
+    // Case 2: Call get_page_dir on a different address space. This should
+    // return an address mapped in the current address space.
+    struct addr_space * const addr_space = create_new_addr_space();
+    struct page_dir * const pd2 = get_page_dir(addr_space);
+
+    // To make sure that the address points to the right thing, manually map the
+    // page directory of addr_space and make sure that they are pointing to the
+    // same physical frame by writting stuff in it. This is ok as the address
+    // spcae will never be used.
+    void * const mapped = addr_space->page_dir_phy_addr;
+    paging_map(mapped, mapped, PAGE_SIZE, VM_WRITE);
+    memset(mapped, 0xA, PAGE_SIZE);
+    for (uint16_t i = 0; i < PAGE_SIZE; ++i) {
+        uint8_t const byte1 = *(((uint8_t*)(pd2))+i);
+        uint8_t const byte2 = *(((uint8_t*)(mapped))+i);
+        TEST_ASSERT(byte1 == byte2);
+    }
+
+    paging_unmap(mapped, PAGE_SIZE);
+    delete_addr_space(addr_space);
+    return true;
+}
+
+static bool get_page_table_test(void) {
+    // Use a page table index that we are sure exists i.e. the page table
+    // containing the current instruction (roughly).
+    uint16_t const index = pde_index(get_page_table_test);
+    // Case 1: Get the page table of the current page dir. This should use the
+    // recursive entry.
+    struct page_dir * const pd1 = get_page_dir(get_curr_addr_space());
+    struct page_table const * const pt1 = get_page_table(pd1, index);
+    uint32_t const vaddr = (1023 << 22) | (((uint32_t)index) << 12);
+    TEST_ASSERT((void*)pt1 == (void*)vaddr);
+
+    // Case 2: Get the page table of a different address space.
+    struct addr_space * const addr_space = create_new_addr_space();
+    struct page_dir * const pd2 = get_page_dir(addr_space);
+    struct page_table const * const pt2 = get_page_table(pd2, index);
+    TEST_ASSERT(pt1 != pt2);
+    for (uint16_t i = 0; i < 1024; ++i) {
+        TEST_ASSERT(compare_ptes(pt1->entry[i], pt2->entry[i]));
+    }
+    delete_addr_space(addr_space);
+    return true;
+}
+
+static bool paging_map_other_addr_space_test(void) {
+    struct addr_space * const test_addr_space = create_new_addr_space();
+
+    void * const frame = alloc_frame();
+
+    // In the kernel address space, the frame will be mapped to 0xA000. In the
+    // other address space, to 0xB000.
+    uint32_t * const vaddr_ker = (uint32_t*)0xA000;
+    uint32_t * const vaddr_other = (uint32_t*)0xB000;
+
+    paging_map(frame, vaddr_ker, PAGE_SIZE, VM_WRITE);
+    paging_map_in(test_addr_space, frame, vaddr_other, PAGE_SIZE, VM_WRITE);
+
+    // In the kernel addr space, set the first word to 0xDEADBEEF.
+    *vaddr_ker = 0xDEADBEEF;
+
+    switch_to_addr_space(test_addr_space);
+    TEST_ASSERT(*vaddr_other == 0xDEADBEEF);
+
+    *vaddr_other = 0xCAFECAFE;
+
+    switch_to_addr_space(get_kernel_addr_space());
+    TEST_ASSERT(*vaddr_ker == 0xCAFECAFE);
+
+    paging_unmap(vaddr_ker, PAGE_SIZE);
+    paging_unmap_in(test_addr_space, vaddr_other, PAGE_SIZE);
+
+    delete_addr_space(test_addr_space);
+    free_frame(frame);
+    return true;
+}
+
+static void paging_unmap_other_addr_space_pg_handler(
+    struct interrupt_frame const * const frame) {
+    LOG("Page fault in paging_unmap_other_addr_space_test.\n");
+
+    // Switch back to the kernel address space in which the address should still
+    // be mapped.
+    switch_to_addr_space(get_kernel_addr_space());
+}
+
+static bool paging_unmap_other_addr_space_test(void) {
+    struct addr_space * const test_addr_space = create_new_addr_space();
+
+    void * const frame = alloc_frame();
+
+    // In the kernel address space, the frame will be mapped to 0xA000. In the
+    // other address space, to 0xB000.
+    uint32_t * const vaddr = (uint32_t*)0xA000;
+
+    paging_map(frame, vaddr, PAGE_SIZE, VM_WRITE);
+    paging_map_in(test_addr_space, frame, vaddr, PAGE_SIZE, VM_WRITE);
+
+    // In the kernel addr space, set the first word to 0xDEADBEEF.
+    *vaddr = 0xDEADBEEF;
+
+    switch_to_addr_space(test_addr_space);
+    TEST_ASSERT(*vaddr == 0xDEADBEEF);
+
+    *vaddr = 0xCAFECAFE;
+
+    switch_to_addr_space(get_kernel_addr_space());
+    TEST_ASSERT(*vaddr == 0xCAFECAFE);
+
+    // Now unmap the frame from the test address space.
+    paging_unmap_in(test_addr_space, vaddr, PAGE_SIZE);
+
+    interrupt_register_global_callback(14,
+        paging_unmap_other_addr_space_pg_handler);
+
+    // Switch to the test address space and try to write again.
+    switch_to_addr_space(test_addr_space);
+
+    // This will trigger a page fault. The page fault handler will put us back
+    // into the kernel address space.
+    *vaddr = 0xCAFECAFE;
+
+    TEST_ASSERT(get_curr_addr_space() == get_kernel_addr_space());
+
+    paging_unmap(vaddr, PAGE_SIZE);
+
+    interrupt_delete_global_callback(14);
+    delete_addr_space(test_addr_space);
+    free_frame(frame);
+    return true;
+}
+
+static bool paging_find_cont_non_mapped_pages_other_addr_space_test(void) {
+    struct addr_space * const test_addr_space = create_new_addr_space();
+    void * const frame = alloc_frame();
+
+    // Map the frame to its identity postion + at 3 pages after that.
+    // Essentially we are creating a hole between the two mapped pages of size 2
+    // * PAGE_SIZE.
+    paging_map_in(test_addr_space, frame, frame, PAGE_SIZE, 0);
+    paging_map_in(test_addr_space, frame, frame + 3 * PAGE_SIZE, PAGE_SIZE, 0);
+
+    void * const start2 =
+        paging_find_contiguous_non_mapped_pages_in(test_addr_space, frame, 2);
+    TEST_ASSERT(start2 == frame + PAGE_SIZE);
+
+    // We cannot fit 3 frames between the two pages, it has to go after the
+    // second page.
+    void * const start3 =
+        paging_find_contiguous_non_mapped_pages_in(test_addr_space, frame, 3);
+    TEST_ASSERT(start3 == frame + 4 * PAGE_SIZE);
+
+    paging_unmap_in(test_addr_space, frame, PAGE_SIZE);
+    paging_unmap_in(test_addr_space, frame + 3 * PAGE_SIZE, PAGE_SIZE);
+    free_frame(frame);
+    delete_addr_space(test_addr_space);
+    return true;
+}
+
+// Check that creating a new address space gives it the temp mapping page table.
+static bool temp_mapping_page_table_in_new_addr_space_test(void) {
+    struct addr_space * const addr_space = create_new_addr_space();
+
+    struct page_dir const * const curr_pd = get_page_dir(get_curr_addr_space());
+    struct page_dir const * const other_pd = get_page_dir(addr_space);
+    TEST_ASSERT(curr_pd != other_pd);
+
+    union pde_t const curr_pde = curr_pd->entry[TEMP_MAP_PDE_IDX];
+    union pde_t const other_pde = other_pd->entry[TEMP_MAP_PDE_IDX];
+
+    TEST_ASSERT(curr_pde.present && curr_pde.present == other_pde.present);
+    TEST_ASSERT(curr_pde.writable        == other_pde.writable);
+    TEST_ASSERT(curr_pde.user_accessible == other_pde.user_accessible);
+    TEST_ASSERT(curr_pde.write_through   == other_pde.write_through);
+    TEST_ASSERT(curr_pde.cache_disable   == other_pde.cache_disable);
+    TEST_ASSERT(curr_pde.accessed        == other_pde.accessed);
+    TEST_ASSERT(curr_pde.page_table_addr == other_pde.page_table_addr);
+    delete_addr_space(addr_space);
+    return true;
+}
+
+static bool paging_create_temp_mapping_test(void) {
+    uint32_t * const frame1 = alloc_frame();
+    uint32_t * const frame2 = alloc_frame();
+
+    TEST_ASSERT(frame1 != frame2);
+
+    // ID mapp both frames.
+    paging_map(frame1, frame1, PAGE_SIZE, VM_WRITE);
+    paging_map(frame2, frame2, PAGE_SIZE, VM_WRITE);
+
+    *frame1 = 0x0;
+    *frame2 = 0x0;
+
+    // Create a temp mapping on the first frame and check that the write to this
+    // mapping do reach frame1.
+    uint32_t * const temp_map1 = create_temp_mapping(frame1);
+
+    // temp_map1 is deterministic and is the entry of this cpu in the temp page
+    // table.
+    uint32_t const cpu = cpu_id();
+    void const * const exp = (void*)((TEMP_MAP_PDE_IDX << 22) | (cpu << 12));
+    TEST_ASSERT(exp == temp_map1);
+
+    *temp_map1 = 0xABCDEF00;
+    TEST_ASSERT(*frame1 == 0xABCDEF00);
+    // frame2 unchanged.
+    TEST_ASSERT(*frame2 == 0x0);
+
+    // Do the same thing with frame2.
+    uint32_t * const temp_map2 = create_temp_mapping(frame2);
+    // Both temp mapping are using the same address.
+    TEST_ASSERT(temp_map2 == temp_map1);
+
+    *temp_map2 = 0xDEADCAFE;
+    TEST_ASSERT(*frame2 == 0xDEADCAFE);
+    TEST_ASSERT(*frame1 == 0xABCDEF00);
+
+    paging_unmap(frame1, PAGE_SIZE);
+    paging_unmap(frame2, PAGE_SIZE);
+    free_frame(frame1);
+    free_frame(frame2);
+    return true;
+}
+
+static void remote_paging_create_temp_mapping_test(void * success_flag) {
+    cpu_set_interrupt_flag(false);
+    bool const res1 = paging_create_temp_mapping_test();
+    bool const res2 = true;
+    cpu_set_interrupt_flag(true);
+    *(bool*)success_flag = res1 && res2;
+}
+
+// This test runs the paging_create_temp_mapping_test() on remote cpu. This is a
+// regression test for the bug in create_temp_mapping() where the computed
+// address used to disable an old temp mapping was wrong.
+static bool paging_create_temp_mapping_remote_cpus_test(void) {
+    cpu_set_interrupt_flag(true);
+    for (uint8_t cpu = 0; cpu < acpi_get_number_cpus(); ++cpu) {
+        if (cpu == cpu_id()) {
+            continue;
+        }
+
+        bool success = false;
+        exec_remote_call(cpu,
+                         remote_paging_create_temp_mapping_test,
+                         &success,
+                         true);
+        TEST_ASSERT(success);
+    }
+    cpu_set_interrupt_flag(false);
+    return true;
+}
+
+// Test attempting to create a new mapping while no physical frame is available
+// for a new page table.
+static bool paging_map_with_oom_test(void) {
+    struct addr_space * const addr_space = get_curr_addr_space();
+    void const * const p_addr = NULL;
+    void const * const v_addr = p_addr;
+
+    TEST_ASSERT(!page_is_mapped(addr_space, v_addr));
+
+    // Make sure that no page table already exists for physical address 0x0.
+    struct page_dir * const page_dir = get_page_dir(addr_space);
+    TEST_ASSERT(!page_dir->entry[0].present);
+
+    frame_alloc_set_oom_simulation(true);
+    
+    // Try to create the mapping v_addr -> p_addr. Since there is no page
+    // table already allocated to add the mapping, do_paging_map_in will need to
+    // allocate one. This will fail since there is no frame available.
+    bool const res = do_paging_map_in(addr_space, p_addr, v_addr, PAGE_SIZE, 0);
+    cpu_invalidate_tlb();
+    TEST_ASSERT(res == false);
+    TEST_ASSERT(!page_is_mapped(addr_space, v_addr));
+
+    frame_alloc_set_oom_simulation(false);
+    CLEAR_ERROR();
+    return true;
+}
+
+// This OOM test is a bit more complicated. In this test we want to make sure
+// that if a single page in a do_paging_map_in() call cannot be mapped, then all
+// previous pages that were mapped are unmapped.
+// @param as: The address space to run the test on. The cpu will not change its
+// current address space, only do the mappings on as.
+static bool paging_map_with_oom_test2_runner(struct addr_space * const as) {
+    LOG("Running on addr space %p\n", as);
+    // ID map frame 0. This will create a page table, and make sure that in
+    // future mappins this table will exist.
+    TEST_ASSERT(do_paging_map_in(as, NULL, NULL, PAGE_SIZE, 0));
+    cpu_invalidate_tlb();
+
+    struct page_dir * const page_dir = get_page_dir(as);
+    TEST_ASSERT(page_dir->entry[0].present);
+
+    frame_alloc_set_oom_simulation(true);
+
+    // Now try to map a two frames long memory region at the boundary of the
+    // page table created above, that is: The first frame is pointed by the last
+    // entry of the page table above and the second will need to be pointed by
+    // the first entry of a new page table that needs to be allocated. Since
+    // there is no physical frame available, allocating the second page table
+    // should fail and therefore mapping the second frame should fail.
+    void * const addr = (void*)((0 << 22) | (1023 << 12));
+    // Make sure that only mapping a single frame works, since the page table
+    // already exists.
+    TEST_ASSERT(do_paging_map_in(as, addr, addr, PAGE_SIZE, 0));
+    cpu_invalidate_tlb();
+    TEST_ASSERT(page_is_mapped(as, addr));
+    do_paging_unmap_in(as, addr, PAGE_SIZE, false);
+    cpu_invalidate_tlb();
+
+    // Now 2 pages should fail.
+    TEST_ASSERT(!do_paging_map_in(as, addr, addr, 2 * PAGE_SIZE, 0));
+    cpu_invalidate_tlb();
+    // The first frame should not be mapped.
+    TEST_ASSERT(!page_is_mapped(as, addr));
+
+    frame_alloc_set_oom_simulation(false);
+    do_paging_unmap_in(as, NULL, PAGE_SIZE, false);
+    cpu_invalidate_tlb();
+    CLEAR_ERROR();
+    return true;
+}
+
+static bool paging_map_with_oom_test2_curr_addr_space(void) {
+    return paging_map_with_oom_test2_runner(get_curr_addr_space());
+}
+
+static bool paging_map_with_oom_test2_other_addr_space(void) {
+    struct addr_space * const addr_space = create_new_addr_space();
+    TEST_ASSERT(paging_map_with_oom_test2_runner(addr_space));
+    delete_addr_space(addr_space);
+    return true;
+}
+
+// Make sure unmapping works as expected even in the case of OOM.
+static bool paging_unmap_with_oom_runner(struct addr_space * const as) {
+    void const * const p_addr = NULL;
+    void const * const v_addr = p_addr;
+
+    TEST_ASSERT(!page_is_mapped(as, v_addr));
+
+    // Make sure that no page table already exists for physical address 0x0.
+    struct page_dir * const page_dir = get_page_dir(as);
+    TEST_ASSERT(!page_dir->entry[0].present);
+
+    // ID map frame 0.
+    TEST_ASSERT(do_paging_map_in(as, p_addr, v_addr, PAGE_SIZE, 0));
+    cpu_invalidate_tlb();
+
+    // Unmap frame 0.
+    uint32_t const alloc_before = frames_allocated();
+    frame_alloc_set_oom_simulation(true);
+    do_paging_unmap_in(as, v_addr, PAGE_SIZE, false);
+    cpu_invalidate_tlb();
+    uint32_t const alloc_after = frames_allocated();
+    TEST_ASSERT(!page_is_mapped(as, v_addr));
+    TEST_ASSERT(alloc_after == alloc_before - 1);
+    frame_alloc_set_oom_simulation(false);
+    CLEAR_ERROR();
+    return true;
+}
+
+static bool paging_unmap_with_oom_curr_addr_space(void) {
+    return paging_unmap_with_oom_runner(get_curr_addr_space());
+}
+
+static bool paging_unmap_with_oom_other_addr_space(void) {
+    struct addr_space * const addr_space = create_new_addr_space();
+    TEST_ASSERT(paging_unmap_with_oom_runner(addr_space));
+    delete_addr_space(addr_space);
+    return true;
+}
+
+void paging_test(void) {
+    TEST_FWK_RUN(paging_create_recursive_entry_test);
+    TEST_FWK_RUN(paging_get_curr_page_dir_vaddr_test);
+    TEST_FWK_RUN(paging_get_page_table_vaddr_test);
+    TEST_FWK_RUN(paging_pde_and_pte_index_test);
+    TEST_FWK_RUN(paging_map_page_page_table_test);
+    TEST_FWK_RUN(paging_map_test);
+    TEST_FWK_RUN(paging_pagefault_test);
+    TEST_FWK_RUN(paging_unmap_page_test);
+    TEST_FWK_RUN(paging_unmap_frees_frames_test);
+    TEST_FWK_RUN(paging_page_is_mapped_test);
+    TEST_FWK_RUN(paging_find_next_non_mapped_page_test);
+    TEST_FWK_RUN(paging_find_next_non_mapped_page_end_test);
+    TEST_FWK_RUN(paging_compute_hole_size_test);
+    TEST_FWK_RUN(paging_find_contiguous_non_mapped_pages_test);
+    TEST_FWK_RUN(paging_idempotency_test);
+    TEST_FWK_RUN(paging_non_aligned_addrs);
+    TEST_FWK_RUN(paging_tlb_shootdown_test);
+    TEST_FWK_RUN(get_page_dir_test);
+    TEST_FWK_RUN(get_page_table_test);
+    TEST_FWK_RUN(paging_map_other_addr_space_test);
+    TEST_FWK_RUN(paging_unmap_other_addr_space_test);
+    TEST_FWK_RUN(paging_find_cont_non_mapped_pages_other_addr_space_test);
+    TEST_FWK_RUN(temp_mapping_page_table_in_new_addr_space_test);
+    TEST_FWK_RUN(paging_create_temp_mapping_test);
+    TEST_FWK_RUN(paging_create_temp_mapping_remote_cpus_test);
+    TEST_FWK_RUN(paging_map_with_oom_test);
+    TEST_FWK_RUN(paging_map_with_oom_test2_curr_addr_space);
+    TEST_FWK_RUN(paging_map_with_oom_test2_other_addr_space);
+    TEST_FWK_RUN(paging_unmap_with_oom_curr_addr_space);
+    TEST_FWK_RUN(paging_unmap_with_oom_other_addr_space);
+}

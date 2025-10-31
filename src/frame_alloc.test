@@ -1,0 +1,121 @@
+#include <test.h>
+#include <kernel_map.h>
+
+// Test allocation a few frames, freeing some and reallocating new ones. We
+// should see the same addresses.
+static bool frame_allocator_alloc_and_free_frame_test(void) {
+    uint32_t const n_allocs = min_u32(32, FRAME_BITMAP.free);
+    void const * frames[n_allocs];
+
+    for (uint32_t i = 0; i < n_allocs; ++i) {
+        // Allocate a new frame, we should see the addresses monotically
+        // increasing.
+        void const * const f = alloc_frame();
+        LOG("Allocated frame at %p\n", f);
+        frames[i] = f;
+        if (i) {
+            TEST_ASSERT(f > frames[i-1]);
+        }
+    }
+
+    // Free up all even frames.
+    for (uint32_t i = 0; i < n_allocs; ++i) {
+        if (i % 2 == 0) {
+            free_frame(frames[i]);
+            // Note that we do not remove the pointer from the frames array. We
+            // will reuse them later.
+        }
+    }
+
+    // Reallocate all even indices. Check that we get the same frames as before.
+    for (uint32_t i = 0; i < n_allocs; ++i) {
+        if (i % 2 == 0) {
+            void const * const f = alloc_frame();
+            TEST_ASSERT(frames[i] == f);
+        }
+    }
+
+    // Test is over, free up all the frames.
+    for (uint32_t i = 0; i < n_allocs; ++i) {
+        free_frame(frames[i]);
+    }
+    return true;
+}
+
+// Check that the frame allocator reports the correct number of frames being
+// currently allocated.
+static bool frame_allocator_frames_allocated_test(void) {
+    uint32_t const start = frames_allocated();
+    uint32_t const n_allocs = 32;
+    void const * frames[n_allocs];
+
+    // Allocate frames.
+    for (uint32_t i = 0; i < n_allocs; ++i) {
+        TEST_ASSERT(frames_allocated() == start + i);
+        frames[i] = alloc_frame();
+        TEST_ASSERT(frames_allocated() == start + i + 1);
+    }
+
+    // Deallocate frames.
+    for (int32_t i = n_allocs - 1; i >= 0; --i) {
+        TEST_ASSERT(frames_allocated() == start + (uint32_t)i + 1);
+        free_frame(frames[i]);
+        TEST_ASSERT(frames_allocated() == start + (uint32_t)i);
+    }
+
+    return true;
+}
+
+static bool frame_allocator_oom_simulation_test(void) {
+    struct bitmap * const bitmap = get_bitmap_and_lock();
+    spinlock_unlock(&FRAME_ALLOC_LOCK);
+
+    TEST_ASSERT(bitmap->free);
+
+    frame_alloc_set_oom_simulation(true);
+    TEST_ASSERT(alloc_frame() == NO_FRAME);
+    frame_alloc_set_oom_simulation(false);
+
+    void * const addr = alloc_frame();
+    TEST_ASSERT(addr != NO_FRAME);
+    free_frame(addr);
+    CLEAR_ERROR();
+    return true;
+}
+
+// Test if a given physical address is under the 1MiB address.
+// @param addr: The physical address to test.
+// @return: true if addr points under 1MiB, false otherwise.
+static bool is_under_1mib(void const * const addr) {
+    return (uint32_t)addr < (1 << 20);
+}
+
+static bool frame_alloc_low_mem_test(void) {
+    void * frames[LOW_MEM_MAX_IDX + 1] = {NO_FRAME};
+    void * new_frame = NO_FRAME;
+    uint32_t num_frames = 0;
+    do {
+        new_frame = alloc_frame_low_mem();
+        TEST_ASSERT(is_under_1mib(new_frame) || new_frame == NO_FRAME);
+        frames[num_frames] = new_frame;
+        num_frames ++;
+    } while (new_frame != NO_FRAME);
+    TEST_ASSERT(num_frames);
+
+    LOG("Allocated %u frames under 1MiB\n", num_frames);
+    LOG("Last allocated frame @ %p\n", frames[num_frames - 2]);
+    for (uint32_t i = 0; i < num_frames - 1; ++i) {
+        free_frame(frames[i]);
+    }
+    // Since we allocate all the low frames until we can't, we expect to run
+    // into an error.
+    CLEAR_ERROR();
+    return true;
+}
+
+void frame_alloc_test(void) {
+    TEST_FWK_RUN(frame_allocator_alloc_and_free_frame_test);
+    TEST_FWK_RUN(frame_allocator_frames_allocated_test);
+    TEST_FWK_RUN(frame_allocator_oom_simulation_test);
+    TEST_FWK_RUN(frame_alloc_low_mem_test);
+}

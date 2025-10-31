@@ -1,0 +1,936 @@
+#include <test.h>
+#include <acpi.h>
+#include <ipm.h>
+#include <proc_test_helpers.h>
+
+static bool get_stack_bottom_test(void) {
+    void const * const stack_top = 0x0;
+    uint32_t const stack_size = 1;
+    TEST_ASSERT(get_stack_bottom(stack_top, stack_size) == (void*)0xFFC);
+    return true;
+}
+
+static bool create_proc_test(void) {
+    struct proc * const proc = create_proc();
+
+    // Check that registers are initialized correctly.
+    TEST_ASSERT(proc->registers.edi == 0);
+    TEST_ASSERT(proc->registers.esi == 0);
+    TEST_ASSERT(proc->registers.ebp == (reg_t)proc->user_stack.bottom);
+    TEST_ASSERT(proc->registers.ebx == 0);
+    TEST_ASSERT(proc->registers.edx == 0);
+    TEST_ASSERT(proc->registers.ecx == 0);
+    TEST_ASSERT(proc->registers.eax == 0);
+    TEST_ASSERT(proc->registers.eip == 0);
+    TEST_ASSERT(proc->registers.eflags == 1 << 9);
+    TEST_ASSERT(proc->registers.esp == (reg_t)(proc->user_stack.bottom));
+
+    // Make sure the kernel stack contains the correct stack frames to call
+    // initial_ret_from_spawn(proc) as soon as the first context switch to this
+    // proc.
+    uint32_t const * const kesp = (uint32_t const*)proc->kernel_stack_ptr;
+    // First four values on the stack are the callee-saved values popped by
+    // do_context_switch after switching to the next process.
+    TEST_ASSERT(kesp[0] == 0);
+    TEST_ASSERT(kesp[1] == 0);
+    TEST_ASSERT(kesp[2] == 0);
+    TEST_ASSERT(kesp[3] == 0);
+    TEST_ASSERT(kesp[4] == (uint32_t)&initial_ret_from_spawn);
+    TEST_ASSERT(kesp[5] == (uint32_t)&catch_kstack_underflow);
+    TEST_ASSERT(kesp[6] == (uint32_t)proc);
+
+
+    // No program has been loaded in this process yet.
+    TEST_ASSERT(proc->state_flags == PROC_WAITING_EIP);
+
+    delete_proc(proc);
+    return true;
+}
+
+static bool create_kproc_test(void) {
+    void * const func = (void *)0xDEADBEEF;
+    void * const arg = (void *)0xABCDEF;
+    struct proc * const proc = create_kproc(func, arg);
+
+    // Values of proc->registers are not used in the case of kernel processes.
+    // No need to check them.
+    // Check that current stack frame contains correct values.
+    uint32_t const * const esp = (uint32_t const *)proc->kernel_stack_ptr;
+    TEST_ASSERT(esp[0] == 0);
+    TEST_ASSERT(esp[1] == 0);
+    TEST_ASSERT(esp[2] == 0);
+    TEST_ASSERT(esp[3] == 0);
+    TEST_ASSERT(esp[4] == (uint32_t)func);
+    TEST_ASSERT(esp[5] == (uint32_t)&catch_kstack_underflow);
+    TEST_ASSERT(esp[6] == (uint32_t)arg);
+
+    TEST_ASSERT(proc->state_flags == PROC_RUNNABLE);
+
+    delete_proc(proc);
+    return true;
+}
+
+// Tries to execute a privileged instruction.
+extern void privileged_instr_in_ring3_code(void);
+
+static bool volatile privileged_instr_in_ring3_gp_raised = false;
+static reg_t privileged_instr_in_ring3_expected_eip = 0;
+static void privileged_instr_in_ring3_gp_handler(
+    struct interrupt_frame const * const frame) {
+
+    LOG("General protection fault recieved on cpu %u\n", cpu_id());
+
+    // Check that the EIP points to the correct instruction and that the
+    // original CS was user code segment.
+    privileged_instr_in_ring3_gp_raised =
+        frame->registers->eip == privileged_instr_in_ring3_expected_eip &&
+        frame->registers->cs == user_code_seg_sel().value;
+
+    // Wait for the cpu running the test to re-init this cpu.
+    lock_up();
+}
+
+static bool privileged_instr_in_ring3_test(void) {
+    struct proc * const proc = create_proc();
+
+    extern uint8_t privileged_instr_in_ring3_code_start;
+    extern uint8_t privileged_instr_in_ring3_code_end;
+    size_t const len = &privileged_instr_in_ring3_code_end -
+        &privileged_instr_in_ring3_code_start;
+    void const * const code = privileged_instr_in_ring3_code;
+
+    copy_code_to_proc(proc, code, len);
+    // The very first instruction should be the one raising the #GP.
+    privileged_instr_in_ring3_expected_eip = proc->registers.eip;
+
+    // Vector for a General Protection Fault.
+    uint8_t const v = 13;
+    interrupt_register_global_callback(v, privileged_instr_in_ring3_gp_handler);
+
+    TEST_ASSERT(acpi_get_number_cpus() > 1);
+    uint8_t const target = (cpu_id() + 1) % acpi_get_number_cpus();
+
+    // make the other cpu execute the process. we cannot wait since the
+    // exec_proc function does not return.
+    exec_remote_call(target, exec_proc, proc, false);
+
+    // The process running in ring 3 will try to execute the cli instruction
+    // which is a privileged instruction. Therefore a general protection fault
+    // should be raise. The privileged_instr_in_ring3_gp_handler() will set the
+    // privileged_instr_in_ring3_gp_raised bit to true when that happens.
+    while (!privileged_instr_in_ring3_gp_raised) {
+        cpu_pause();
+    }
+
+    // The remote cpu is stuck executing the process. Unstuck it by
+    // re-initializing it.
+    init_aps();
+
+    interrupt_delete_global_callback(v);
+    delete_proc(proc);
+    return true;
+}
+
+extern void kernel_access_from_ring3_code(void);
+
+static reg_t kernel_access_from_ring3_expected_eip = 0;
+uint32_t kernel_access_from_ring3_kernel_var = 0xDEADBEEF;
+static bool kernel_access_from_ring3_pg_ok = false;
+
+static void kernel_access_from_ring3_pg_handler(
+    struct interrupt_frame const * const frame) {
+    LOG("Page fault from ring 3\n");
+    LOG("Error Code = %x\n", frame->error_code);
+    bool success = true;
+    success &= frame->registers->cs == user_code_seg_sel().value;
+    success &= frame->registers->eip == kernel_access_from_ring3_expected_eip;
+    success &= cpu_read_cr2() == &kernel_access_from_ring3_kernel_var;
+    // The error code should have the following bits set: User-mode access,
+    // Write, Page-level protection violation.
+    success &= frame->error_code == ((1 << 2) | (1 << 1) | 1);
+    kernel_access_from_ring3_pg_ok = success;
+
+    lock_up();
+}
+
+// Test that a process running in ring 3 gets a page fault when trying to access
+// kernel data.
+static bool kernel_access_from_ring3_test(void) {
+    struct proc * const proc = create_proc();
+
+    extern uint8_t kernel_access_from_ring3_code_start;
+    extern uint8_t kernel_access_from_ring3_code_end;
+    size_t const len = &kernel_access_from_ring3_code_end -
+        &kernel_access_from_ring3_code_start;
+    void const * const code = kernel_access_from_ring3_code;
+
+    copy_code_to_proc(proc, code, len);
+
+    kernel_access_from_ring3_expected_eip = proc->registers.eip;
+
+    interrupt_register_global_callback(14, kernel_access_from_ring3_pg_handler);
+
+    TEST_ASSERT(acpi_get_number_cpus() > 1);
+    uint8_t const target = (cpu_id() + 1) % acpi_get_number_cpus();
+
+    // make the other cpu execute the process. we cannot wait since the
+    // exec_proc function does not return.
+    exec_remote_call(target, exec_proc, proc, false);
+
+    while (!kernel_access_from_ring3_pg_ok) {
+        cpu_pause();
+    }
+
+    // The remote cpu is stuck executing the process. Unstuck it by
+    // re-initializing it.
+    init_aps();
+    interrupt_delete_global_callback(14);
+    delete_proc(proc);
+    return true;
+}
+
+// This percpu variable is used by the kernel process to make sure that it can
+// access the percpu variables.
+DECLARE_PER_CPU(uint64_t, kernel_process_test_data);
+static uint64_t kernel_process_test_data_expected = 0;
+static uint16_t kernel_process_test_expected_gs = 0;
+static bool volatile kernel_process_test_success = false;
+static void * kernel_process_expected_arg = NULL;
+
+static void kernel_process_code(void * arg) {
+    LOG("[%u] Kernel process is running kernel code.\n", cpu_id());
+    bool success = true;
+
+    // Check that the correct arg was passed onto the stack.
+    success &= arg == kernel_process_expected_arg;
+
+    // Make sure we are in ring 0.
+    success &= cpu_read_cs().value == kernel_code_selector().value;
+    success &= cpu_read_ds().value == kernel_data_selector().value;
+    success &= cpu_read_fs().value == kernel_data_selector().value;
+    success &= cpu_read_es().value == kernel_data_selector().value;
+    success &= cpu_read_ss().value == kernel_data_selector().value;
+    success &= cpu_read_gs().value == kernel_process_test_expected_gs;
+
+    // Try to access the cpu vars.
+    preempt_disable();
+    success &= this_cpu_var(kernel_process_test_data) ==
+        kernel_process_test_data_expected;
+    preempt_enable();
+
+    // Try to execute some privileged instructions.
+    cpu_set_interrupt_flag(false);
+    cpu_set_interrupt_flag(true);
+
+    kernel_process_test_success = success;
+
+    // Wait to be reset.
+    lock_up();
+}
+
+static void remote_read_gs(void * arg) {
+    uint16_t const expected_gs = cpu_read_gs().value;
+    *(uint16_t*)arg = expected_gs;
+}
+
+static bool kernel_process_test(void) {
+    void * const arg = (void*)0xDEADBABE;
+    kernel_process_expected_arg = arg;
+
+    struct proc * const kproc = create_kproc(kernel_process_code, arg);
+
+    uint64_t const rand = read_tsc();
+    kernel_process_test_data_expected = rand;
+
+    TEST_ASSERT(acpi_get_number_cpus() > 1);
+    uint8_t const target = (cpu_id() + 1) % acpi_get_number_cpus();
+
+    cpu_var(kernel_process_test_data, target) = rand;
+
+    // Make the target cpu write down its percpu segment selector into
+    // kernel_process_test_expected_gs.
+    exec_remote_call(target,
+                     remote_read_gs,
+                     &kernel_process_test_expected_gs,
+                     true);
+
+    // make the other cpu execute the process. we cannot wait since the
+    // exec_proc function does not return.
+    exec_remote_call(target, exec_proc, kproc, false);
+
+    while (!kernel_process_test_success) {
+        cpu_pause();
+    }
+
+    init_aps();
+    delete_proc(kproc);
+    return true;
+}
+
+static bool create_proc_oom_test(void) {
+    frame_alloc_set_oom_simulation(true);
+    TEST_ASSERT(!create_proc());
+    TEST_ASSERT(!create_kproc(NULL, NULL));
+    frame_alloc_set_oom_simulation(false);
+    CLEAR_ERROR();
+    return true;
+}
+
+// When calling save_registers() from C code it is hard to predict the value of
+// ESP and EFLAGS. For that reason, the ASM code actually calling save_registers
+// will write the value of ESP and EFLAGS in the following variable just before
+// the call.
+reg_t save_registers_test_exp_esp;
+reg_t save_registers_test_exp_eflags;
+
+// Test the save_registers() function.
+static bool save_registers_test(void) {
+
+    // The test routine is written in ASM and will set all registers to some
+    // values (except CS, DS, and SS), call save_registers() with the
+    // destination passed as argument, restore the registers and return.
+    extern void save_registers_test_routine(struct register_save_area *);
+
+    struct register_save_area regs;
+    save_registers_test_routine(&regs);
+
+    TEST_ASSERT(regs.eax == 0xAAAAAAAA);
+    TEST_ASSERT(regs.ebx == 0xBBBBBBBB);
+    TEST_ASSERT(regs.ecx == 0xCCCCCCCC);
+    TEST_ASSERT(regs.edx == 0xDDDDDDDD);
+    TEST_ASSERT(regs.esi == 0xDEADBEEF);
+    TEST_ASSERT(regs.edi == 0xBEEFBABE);
+    TEST_ASSERT(regs.ebp == 0xDEADBABE);
+    TEST_ASSERT(regs.esp == save_registers_test_exp_esp);
+
+    TEST_ASSERT(regs.eip == 0xDEADC0DE);
+    TEST_ASSERT(regs.eflags == save_registers_test_exp_eflags);
+    
+    union segment_selector_t const curr_gs = cpu_read_gs();
+    TEST_ASSERT(regs.cs == kernel_code_selector().value);
+    TEST_ASSERT(regs.ds == kernel_data_selector().value);
+    TEST_ASSERT(regs.es == curr_gs.value);
+    TEST_ASSERT(regs.fs == curr_gs.value);
+    TEST_ASSERT(regs.gs == kernel_data_selector().value);
+    TEST_ASSERT(regs.ss == kernel_data_selector().value);
+    return true;
+}
+
+// This struct is used in multiple tests to check the values of registers in
+// process' contexts.
+struct proc_test_data {
+    // If 1 then the process is done writting its registers into the `registers`
+    // field below.
+    uint32_t volatile flag;
+    // Contains the values of all the registers as they appear in the process
+    // once it is running. Only valid if flag is 1.
+    struct register_save_area registers;
+};
+
+// Generate a "random" uint32_t using the TSC.
+// @return: An arbitrary uint32_t.
+static uint32_t poor_mans_rand(void) {
+    uint64_t const tsc = read_tsc();
+    return (uint32_t)tsc;
+}
+
+// Helper function used to set the saved registers of a process to some
+// arbitrary values.
+// @param proc: The proc to set the registers for.
+// Note: Some of the registers CANNOT have arbitrary values, those are:
+//  - EIP: Otherwise we would have a #PF when doing the iret to the process.
+//  - ESP: The process will push onto its stack so the ESP must point onto its
+//  stack.
+//  - CS: Otherwise we would have a #PF when doing the iret to the process.
+//  - SS: The process will push onto its stack, hence SS must be a valid segment
+//  with correct privileges.
+static void set_registers_for_test(struct proc * const proc) {
+    proc->registers.eax = poor_mans_rand();
+    proc->registers.ebx = poor_mans_rand();
+    proc->registers.ecx = poor_mans_rand();
+    proc->registers.edx = poor_mans_rand();
+    proc->registers.esi = poor_mans_rand();
+    proc->registers.edi = poor_mans_rand();
+    proc->registers.ebp = poor_mans_rand();
+    // For the EFLAGS, make sure the interrupts are enabled. The bit 1 MUST be
+    // set as it is always 1 in x86. This is to avoid comparison failure.
+    proc->registers.eflags = (1 << 9) | 0x2;
+
+    // For segment registers, set user segments. This is because setting kernel
+    // segments for user process will not work as IRET would zero them out. This
+    // is a quirky behaviour of x86.
+    uint32_t const ud = user_data_seg_sel().value;
+    uint32_t const uc = user_data_seg_sel().value;
+    proc->registers.es = poor_mans_rand() % 2 ? ud : uc;
+    proc->registers.fs = poor_mans_rand() % 2 ? ud : uc;
+    proc->registers.ds = poor_mans_rand() % 2 ? ud : uc;
+    proc->registers.gs = poor_mans_rand() % 2 ? ud : uc;
+}
+
+// =============================================================================
+// switch_to_proc() tests. In these tests we start execution of a process using
+// switch_to_proc() and checks that the process starts with the correct values
+// loaded into its registers (GPs, EFLAGS, and segment registers). This test is
+// done for ring 0 and ring 3.
+
+// Run the test for a certain ring.
+// @param ring: The ring of the process to create and execute.
+// @return: true if the test is successful, false otherwise.
+static bool switch_to_proc_test_ring3(void) {
+    // This test runs as follows:
+    //  1. The process is created.
+    //  2. The process' registers (saved into the struct proc) are set to some
+    //  values.
+    //  3. A struct proc_test_data is pushed onto the process' stack (by this
+    //  function, NOT the process itself) and initialized.
+    //  4. The process is run and executes switch_to_proc_test_routine. This
+    //  routine will copy the register values into the struct proc_test_data
+    //  onto the stack.
+    //  5. Wait for the process to indicate that it is done by waiting on the
+    //  `flag` field of the struct proc_test_data.
+    //  6. Compare the register values reported in the struct proc_test_data
+    //  with the expected values.
+
+    // This function is the code of the process. It expects the ESP register to
+    // point to a struct proc_test_data onto the stack. This function will fill
+    // the struct with the current values of its registers before writing 1 into
+    // the `flag` field.
+    extern void switch_to_proc_test_routine(void);
+
+    struct proc * const p = create_test_proc(3, switch_to_proc_test_routine);
+
+    // The cpu on which the process will run.
+    uint8_t const cpu = TEST_TARGET_CPU(0);
+
+    set_registers_for_test(p);
+    
+    // Since we are going to read/write into the process' stack, we need to
+    // switch to its address space.
+    switch_to_addr_space(p->addr_space);
+
+    // Prepare the struct proc_test_data onto the process' stack.
+    p->registers.esp -= sizeof(struct proc_test_data);
+    struct proc_test_data * const data = (void*)p->registers.esp;
+    memzero(data, sizeof(*data));
+
+    // Execute proc on remote cpu.
+    exec_remote_call(cpu, exec_proc, p, false);
+
+    // Wait for proc to terminate execution.
+    while (!data->flag) {
+        lapic_sleep(50);
+    }
+
+    // Compare the values of the registers read by the process with the expected
+    // values store into its struct proc.
+    struct register_save_area * const exp = &p->registers;
+    struct register_save_area const * const curr = &data->registers;
+
+    bool const same = memeq(exp, curr, sizeof(*exp));
+    LOG("Comparison = %d\n", same);
+
+    switch_to_addr_space(get_kernel_addr_space());
+
+    init_aps();
+    delete_proc(p);
+    return same;
+}
+
+// =============================================================================
+// interrupt_reg_save() test: This test will check two things:
+//  - When a process is interrupted, the values of the registers reported in the
+//  struct interrupt_frame should correspond to the value of the registers right
+//  before the interrupt.
+//  - When a process resumes execution after being interrupted, the values of
+//  its registers should be the same as right before the interrupt (except for
+//  EIP), provided that the handler does not change the values of the saved
+//  registers.
+//
+// This test works as follows:
+//  1. Create a process. A struct proc_test_data is pushed onto its stack and
+//  ESP is pointing at it.
+//  2. Set the saved registers of the process to some arbitrary values.
+//  3. Run the process. The process will execute the interrupt_reg_save_routine
+//  function which will execute the following:
+//      i.  Execute a int 0x80.
+//      ii. After returning from the interrupt save all the registers into the
+//      struct proc_test_data present on the stack and set its flag to 1.
+//  4. In the interrupt handler for vector 0x80, check that the registers
+//  reported in the struct interrupt_frame are the same as the saved registers
+//  of the struct proc of the process, except for EIP (see code). Return
+//  immediately.
+//  5. (On the cpu executing the test) Wait for the `flag` field to become 1 on
+//  the process' stack.
+//  6. Once `flag` is 1 (indicating that the process as copied its registers
+//  into the struct proc_test_data onto its stack), check that the value of the
+//  registers are the same as the saved values in struct proc.
+
+// Set in the 0x80 handler to indicate if the comparison was successful.
+static bool int_frame_has_correct_regs = false;
+// Because the process will execute the `int 0x80` instruction, the EIP would
+// have advanced at the time of the interrupt. Hence its expected value will be
+// different than in the struct proc.
+static reg_t int_frame_exp_eip = 0x0;
+// The process used in this test.
+struct proc * proc = NULL;
+
+// Handler for the interrupt with vector 0x80.
+static void int_reg_save_handler(struct interrupt_frame const * const frame) {
+    LOG("Received SW interrupt 0x80 from process\n");
+
+    if (frame->registers->eip != int_frame_exp_eip) {
+        LOG("Disrepancy in EIP\n");
+    } else {
+        proc->registers.eip = int_frame_exp_eip; 
+        struct register_save_area const * const exp = &proc->registers;
+        struct register_save_area const * const curr = frame->registers;
+        bool const same = memeq(exp, curr, sizeof(*exp));
+        LOG("Comparison in interrupt = %d\n", same);
+        int_frame_has_correct_regs = same;
+    }
+}
+
+// Execute the interrupt_reg_save() test for a process in a given privilege
+// ring.
+// @param ring: The ring to use for the process.
+// @return: true on sucess, false otherwise.
+static bool interrupt_reg_save_test_ring3(void) {
+    // i.  Execute a int 0x80.
+    // ii. After returning from the interrupt save all the registers into the
+    //     struct proc_test_data present on the stack and set its flag to 1.
+    extern void interrupt_reg_save_routine(void);
+
+    // The address of the instruction after the INT 0x80 in
+    // interrupt_reg_save_routine.
+    extern uint8_t interrupt_reg_save_routine_after_int;
+
+    interrupt_register_global_callback(SYSCALL_VECTOR, int_reg_save_handler);
+
+    proc = create_test_proc(3, interrupt_reg_save_routine);
+
+    int_frame_has_correct_regs = false;
+    // Compute the expected EIP to see within the interrupt handler.
+    int_frame_exp_eip = proc->registers.eip +
+        ((void*)&interrupt_reg_save_routine_after_int -
+         (void*)&interrupt_reg_save_routine);
+
+    // The cpu on which the process will run.
+    uint8_t const cpu = TEST_TARGET_CPU(0);
+
+    // For kernel processes, the GS is set to the percpu segment of the cpu
+    // running them. Since the process will run on a remote cpu, we need to know
+    // the GS of this cpu for the comparison.
+    union segment_selector_t target_gs;
+    exec_remote_call(cpu, remote_read_gs, &target_gs, true);
+
+    set_registers_for_test(proc);
+
+    // Since we are going to read/write into the process' stack, we need to
+    // switch to its address space.
+    switch_to_addr_space(proc->addr_space);
+
+    // Prepare the struct proc_test_data onto the process' stack.
+    proc->registers.esp -= sizeof(struct proc_test_data);
+    struct proc_test_data * const data = (void*)proc->registers.esp;
+    memzero(data, sizeof(*data));
+
+    // Execute proc on remote cpu.
+    exec_remote_call(cpu, exec_proc, proc, false);
+
+    // Wait for proc to terminate execution.
+    while (!data->flag) {
+        lapic_sleep(50);
+    }
+
+    // Compare the values of the registers read by the process with the expected
+    // values store into its struct proc.
+    struct register_save_area * const exp = &proc->registers;
+    struct register_save_area const * const curr = &data->registers;
+
+    bool const same = memeq(exp, curr, sizeof(*exp));
+    LOG("Comparison = %d\n", same);
+
+    switch_to_addr_space(get_kernel_addr_space());
+
+    interrupt_delete_global_callback(SYSCALL_VECTOR);
+
+    init_aps();
+    delete_proc(proc);
+    return same;
+}
+
+// =============================================================================
+// This test checks that switching to a user process changes the ESP0 of the TSS
+// of the current cpu. This is a regression test of a BUG where switch_to_proc()
+// would not change the ESP0 of the TSS hence causing conflicts if multiple user
+// processes would run on the same cpu.
+
+// The value of the ESP register on the remote cpu during the handling of the
+// interrupt raised by the process.
+static void const * esp0_test_esp_during_int = NULL;
+// The value of the ESP0 of the TSS of the remote cpu during the handling of the
+// interrupt.
+static void const * esp0_test_esp0_during_int = NULL;
+// Indicate to the cpu running the test that the interrupt handler has been
+// called and the two values above are valid.
+static bool volatile esp0_test_handler_done = false;
+
+// Temporary handler for 0x80 during this test. This handler will simply save
+// the values of the ESP register and the ESP0 of the TSS into
+// esp0_test_esp_during_int and esp0_test_esp0_during_int respectively.
+static void esp0_test_handler(struct interrupt_frame const * const frame) {
+    esp0_test_esp_during_int = cpu_read_esp();
+    esp0_test_esp0_during_int = get_tss_esp0(cpu_id());
+    esp0_test_handler_done = true;
+
+    // The execution of the process cannot resume. Simply wait for the other cpu
+    // to reset us.
+    lock_up();
+}
+
+static bool tss_esp0_change_on_context_switch_test(void) {
+    // This test works as follows:
+    //  1. A use process is created, running int_0x80_code.
+    //  2. The process is executed on the remote cpu.
+    //  3. Once the process raise a 0x80 interrupt, the remote cpu will execute
+    //  the appropriate handler (esp0_test_handler) which will save the value of
+    //  both ESP and ESP0 of the TSS in esp0_test_esp_during_int and
+    //  esp0_test_esp0_during_int respectively. Once it is done, it will set
+    //  esp0_test_handler_done to true.
+    //  4. The cpu running this test will wait on esp0_test_handler_done to
+    //  become true.
+    //  5. Once it is true, the cpu running this test will check the following:
+    //      - The ESP reported by the handler MUST lie within the kernel stack
+    //      of the process.
+    //      - The ESP0 must be the address of the bottom of the kernel stack of
+    //      the process.
+
+    esp0_test_handler_done = false;
+
+    // Simply executes a "INT 0x80" instruction.
+    extern void int_0x80_code(void);
+
+    uint8_t const ring = 3;
+    struct proc * const proc = create_test_proc(ring, int_0x80_code);
+
+    interrupt_register_global_callback(SYSCALL_VECTOR, esp0_test_handler);
+
+    // Start the execution of the process on the remote cpu.
+    uint8_t const cpu = TEST_TARGET_CPU(0);
+    exec_remote_call(cpu, exec_proc, proc, false);
+
+    // Wait for the process to raise the interrupt and the remote cpu to execute
+    // the handler and save the ESP and ESP0.
+    while (!esp0_test_handler_done) {
+        lapic_sleep(10);
+    }
+
+    void const * const expected_esp0 = proc->kernel_stack.bottom;
+    TEST_ASSERT(esp0_test_esp0_during_int == expected_esp0);
+    TEST_ASSERT(esp0_test_esp_during_int < proc->kernel_stack.bottom);
+    TEST_ASSERT(proc->kernel_stack.top <= esp0_test_esp_during_int);
+
+    interrupt_delete_global_callback(SYSCALL_VECTOR);
+    init_aps();
+    delete_proc(proc);
+
+    return true;
+}
+
+// =============================================================================
+// do_context_switch() testing. In this test we are running N processes on the
+// same cpu and performing 2N context switches. This test makes sure that
+// registers are not changed between context switches.
+//
+// We mix user processes and kernel processes. There is no scheduler running,
+// hence the test is explicitely using switch_to_proc() to perform the context
+// switches.
+// All N programs are executing the same code (at different priv levels):
+//  1. INT 0x80. This is the very first instruction, no register is changed.
+//  2. Save registers into the struct proc_test_data present on its stack (ESP
+//  is assumed to point to that struct).
+//  3. Write 1 to the flag field of the struct.
+//  4. INT 0x80 again.
+// The test uses a special handler for 0x80 which will perform a context switch
+// every time it is called. Hence the expected interleaving of the processes
+// look as follows:
+//  * Proc 1 starts executing and execute the INT 0x80 instruction.
+//  * The handler for 0x80 performs a context switch.
+//  * Proc 2 starts executing and execute the INT 0x80 instruction.
+//  * The handler for 0x80 performs a context switch.
+//      ...
+//  * Proc N starts executing and execute the INT 0x80 instruction.
+//  * The handler for 0x80 performs a context switch.
+//  * Proc 1 resumes execution after the INT 0x80 and save its registers onto
+//  its stack. Finally it executes a INT 0x80 again.
+//  * The handler for 0x80 performs a context switch.
+//  * Proc 2 resumes execution after the INT 0x80 and save its registers onto
+//  its stack. Finally it executes a INT 0x80 again.
+//  * The handler for 0x80 performs a context switch.
+//      ...
+//  * Proc N resumes execution after the INT 0x80 and save its registers onto
+//  its stack. Finally it executes a INT 0x80 again.
+//  * The handler terminates the execution of all processes.
+// After that the cpu running the test will compare the values of the register
+// reported by the processes (through their stack) with the start values. They
+// should match except for EIP.
+
+// Indicate to the cpu running the test that all the interrupts have been
+// received and that the processes are done running.
+static bool volatile context_switch_test_over = false;
+// The number of 0x80 interrupts received so far.
+static uint32_t context_switch_test_num_ints = 0;
+// The number of processes used in the test.
+static uint32_t context_switch_test_num_procs = 0;
+// The processes used in the test.
+static struct proc **context_switch_test_procs = NULL;
+
+// This is the temporary 0x80 interrupt handler. Its function is to perform the
+// context switch everytime an interrupt is raised.
+static void cs_test_handler(struct interrupt_frame const * const frame) {
+    // Make sure the current process is the one expected.
+    struct proc const * const curr = get_curr_proc();
+    uint32_t const curr_exp_idx = context_switch_test_num_ints %
+        context_switch_test_num_procs;
+    ASSERT(curr == context_switch_test_procs[curr_exp_idx]);
+
+    // Count the number of interrupts.
+    context_switch_test_num_ints ++;
+
+    if (context_switch_test_num_ints == 2 * context_switch_test_num_procs) {
+        // This was the last interrupt, notify the remote cpu running the test
+        // and lock up this cpu awaiting a reset.
+        LOG("Last interrupt, test over\n");
+        context_switch_test_over = true;
+        while (1) {
+            cpu_set_interrupt_flag_and_halt();
+        }
+    } else {
+        // Perform a context switch to the next process in the list. Wrap around
+        // if this is the last process.
+        uint32_t const next_idx = context_switch_test_num_ints %
+            context_switch_test_num_procs;
+        struct proc * const next = context_switch_test_procs[next_idx];
+        preempt_disable();
+        switch_to_proc(next);
+    }
+}
+
+static bool context_switch_test(void) {
+    // i.  Execute a int 0x80.
+    // ii. After returning from the interrupt save all the registers into the
+    //     struct proc_test_data present on the stack.
+    // iii. Immediately execute another 0x80.
+    // Note: We are re-using the interrupt_reg_save_routine() function for this
+    // test in order to avoid the duplication of saving the registers.
+    extern void interrupt_reg_save_routine(void);
+
+    // The address of the instruction after the INT 0x80 in
+    // interrupt_reg_save_routine.
+    extern uint8_t interrupt_reg_save_routine_after_int;
+
+    interrupt_register_global_callback(SYSCALL_VECTOR, cs_test_handler);
+
+    // The cpu on which the processes will run.
+    uint8_t const cpu = TEST_TARGET_CPU(0);
+
+    // For kernel processes, the GS is set to the percpu segment of the cpu
+    // running them. Since the process will run on a remote cpu, we need to know
+    // the GS of this cpu for the comparison.
+    union segment_selector_t target_gs;
+    exec_remote_call(cpu, remote_read_gs, &target_gs, true);
+
+    // Stress test the context switch with 256 processes.
+    uint32_t const num_procs = 256;
+
+    context_switch_test_over = false;
+    context_switch_test_num_ints = 0;
+    context_switch_test_num_procs = num_procs;
+
+    // Allocate the array of processes.
+    size_t const array_size = num_procs * sizeof(*context_switch_test_procs);
+    context_switch_test_procs = kmalloc(array_size);
+
+    // Save the ESP of each process pointing to the struct proc_test_data. This
+    // will be used later in the comparison part.
+    struct proc_test_data ** const datas = kmalloc(num_procs * sizeof(*datas));
+
+    // For the expected values, we cannot simply look at the register values
+    // reported in the struct proc. This is because the context_switch will
+    // overwrite them. Hence we need to save them before the very first context
+    // switch.
+    struct register_save_area * const expected_values =
+        kmalloc(num_procs * sizeof(*expected_values));
+
+    for (uint32_t i = 0; i < num_procs; ++i) {
+        struct proc * proc = create_test_proc(3, interrupt_reg_save_routine);
+        context_switch_test_procs[i] = proc;
+
+        set_registers_for_test(proc);
+
+        // Since we are going to read/write into the process' stack, we need to
+        // switch to its address space.
+        switch_to_addr_space(proc->addr_space);
+
+        // Prepare the struct proc_test_data onto the process' stack.
+        proc->registers.esp -= sizeof(struct proc_test_data);
+        datas[i] = (void*)proc->registers.esp;
+        memzero(datas[i], sizeof(*datas[i]));
+        datas[i]->flag = 1;
+
+        // Save the expected values of the registers.
+        memcpy(&expected_values[i], &proc->registers, sizeof(proc->registers));
+        expected_values[i].eip = expected_values[i].eip +
+            ((void*)&interrupt_reg_save_routine_after_int -
+             (void*)&interrupt_reg_save_routine);
+    }
+
+    // Execute first proc on remote cpu.
+    exec_remote_call(cpu, exec_proc, context_switch_test_procs[0], false);
+
+    // Wait for proc to terminate execution.
+    while (!context_switch_test_over) {
+        lapic_sleep(50);
+    }
+    LOG("Comparing register values\n");
+
+    for (uint32_t i = 0; i < num_procs; ++i) {
+        struct proc_test_data * const data = datas[i];
+
+        switch_to_addr_space(context_switch_test_procs[i]->addr_space);
+        struct register_save_area * const exp = &expected_values[i];
+        struct register_save_area const * const curr = &data->registers;
+        TEST_ASSERT(memeq(exp, curr, sizeof(*exp)));
+    }
+
+    switch_to_addr_space(get_kernel_addr_space());
+
+    interrupt_delete_global_callback(SYSCALL_VECTOR);
+
+    init_aps();
+
+    for (uint32_t i = 0; i < num_procs; ++i) {
+        delete_proc(context_switch_test_procs[i]);
+    }
+    kfree(context_switch_test_procs);
+    kfree(datas);
+    kfree(expected_values);
+    return true;
+}
+
+// =============================================================================
+// kernel proc migration test. In this test we check that migrating a kernel
+// process from core A to core B does not break percpu variables for that
+// process. More specifically, we verify that when running a kernel process on a
+// core, the value of GS must be "pointing" to the percpu segment of that core.
+//
+// This test runs a simple kernel process that executes an INT 0x80. Before the
+// INT, the process executes on core A, before the INT it execute on core B.
+// Before and after the INT the process ASSERTs the value of the GS.
+
+// The expected value of GS before and after the INT instruction respectively.
+static uint16_t kpmt_exp_gs[2];
+// Indicate if the test process has done executing.
+static bool volatile kpmt_proc_done = false;
+
+// The code executed by the test process.
+static void kpmt_proc_code(void * unused) {
+    // Stage 1: We are running on the first cpu, the GS MUST be the same as the
+    // expected value in kpmt_exp_gs[0].
+    uint16_t const gs1 = cpu_read_gs().value;
+    LOG("Stage 1, GS = %x\n", gs1);
+    ASSERT(gs1 == kpmt_exp_gs[0]);
+
+    asm("int $0x80");
+
+    // Stage 1: We have been migrated and are now running on the first cpu, the
+    // GS MUST be the same as the expected value in kpmt_exp_gs[1].
+    uint16_t const gs2 = cpu_read_gs().value;
+    LOG("Stage 2, GS = %x\n", gs2);
+    ASSERT(gs2 == kpmt_exp_gs[1]);
+
+    // Indicate to the cpu running the test that the test is done.
+    kpmt_proc_done = true;
+    while (1) {
+        cpu_set_interrupt_flag_and_halt();
+    }
+}
+
+// When the test process migrates from core A to core B (within the interrupt
+// handler), core A will switch to a "dead" process which will simply halt. This
+// is this process.
+static struct proc * kpmt_dead_proc = NULL;
+// Indicate to the cpu running the test that core A has entered its "dead" test
+// and therefore the test process is ready to be migrated.
+static bool volatile kpmt_first_cpu_dead = false;
+// The code of kpmt_dead_proc.
+static void kpmt_dead_proc_code(void * unused) {
+    LOG("Cpu %u dead\n", cpu_id());
+    kpmt_first_cpu_dead = true;
+    while (1) {
+        cpu_set_interrupt_flag_and_halt();
+    }
+}
+
+// Temp interrupt handler for interrupt 0x80. This handler will perform a
+// context switch to kpmt_dead_proc.
+static void kpmt_int_handler(struct interrupt_frame const * const frame) {
+    // We are on core A.
+    LOG("Process called interrupt handler.\n");
+
+    // Calling switch_to_proc() expects preemption to be disabled.
+    preempt_disable();
+    switch_to_proc(kpmt_dead_proc);
+
+    // We are now on core B after the migration.
+    LOG("Resume execution on second CPU\n");
+}
+
+static bool kernel_proc_migration_correct_gs_test(void) {
+    interrupt_register_global_callback(SYSCALL_VECTOR, kpmt_int_handler);
+
+    kpmt_dead_proc = create_kproc(kpmt_dead_proc_code, NULL);
+
+    struct proc * const proc = create_kproc(kpmt_proc_code, NULL);
+    uint8_t const first_cpu = TEST_TARGET_CPU(0);
+    uint8_t const second_cpu = TEST_TARGET_CPU(1);
+
+    // Get the GS for both cpus.
+    exec_remote_call(first_cpu, remote_read_gs, &kpmt_exp_gs[0], true);
+    exec_remote_call(second_cpu, remote_read_gs, &kpmt_exp_gs[1], true);
+
+    exec_remote_call(first_cpu, exec_proc, proc, false);
+
+    // Wait for the first cpu to "receive" the 0x80 interrupt raised by the test
+    // process and perform a context switch, thus saving the state of the test
+    // proc.
+    TEST_WAIT_FOR(kpmt_first_cpu_dead, 100);
+
+    // Migrate the proc to the second cpu and resume execution.
+    exec_remote_call(second_cpu, exec_proc, proc, false);
+
+    // Wait for the process to be done.
+    TEST_WAIT_FOR(kpmt_proc_done, 100);
+
+    init_aps();
+    interrupt_delete_global_callback(SYSCALL_VECTOR);
+    delete_proc(proc);
+    delete_proc(kpmt_dead_proc);
+    return true;
+}
+
+void proc_test(void) {
+    TEST_FWK_RUN(get_stack_bottom_test);
+    TEST_FWK_RUN(create_proc_test);
+    TEST_FWK_RUN(create_kproc_test);
+    TEST_FWK_RUN(privileged_instr_in_ring3_test);
+    TEST_FWK_RUN(kernel_access_from_ring3_test);
+    TEST_FWK_RUN(kernel_process_test);
+    TEST_FWK_RUN(create_proc_oom_test);
+    TEST_FWK_RUN(save_registers_test);
+    TEST_FWK_RUN(switch_to_proc_test_ring3);
+    TEST_FWK_RUN(interrupt_reg_save_test_ring3);
+    TEST_FWK_RUN(tss_esp0_change_on_context_switch_test);
+    TEST_FWK_RUN(context_switch_test);
+    TEST_FWK_RUN(kernel_proc_migration_correct_gs_test);
+}
